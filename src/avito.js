@@ -91,6 +91,9 @@ export class Avito {
   autoloadUpload() { return this.request('POST', '/autoload/v1/upload'); }
   lastReport() { return this.request('GET', '/autoload/v2/reports/last_completed_report'); }
   reportItems(reportId, page = 0) { return this.request('GET', `/autoload/v2/reports/${reportId}/items`, { query: { page, per_page: 200 } }); }
+  // Справочник категорий и полей. Пути не подтверждены на реальном аккаунте — см. catalog.js.
+  catalogTree() { return this.request('GET', '/autoload/v1/user-docs/tree'); }
+  catalogFields(nodeSlug) { return this.request('GET', `/autoload/v1/user-docs/node/${encodeURIComponent(nodeSlug)}/fields`); }
   avitoIdsByAdIds(adIds) { return this.request('GET', '/autoload/v2/items/avito_ids', { query: { query: adIds.join(',') } }); }
 
   // ---------- Мессенджер ----------

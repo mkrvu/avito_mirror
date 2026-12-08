@@ -389,7 +389,11 @@ async function renderAds(content) {
   if (c.feed_dirty) {
     page.append(h('div', { class: 'banner' }, h('div', { class: 'grow', style: { flex: 1 } }, 'Есть изменения, которые ещё не отправлены на Авито. Они уйдут при следующей плановой автозагрузке, или выгрузите сейчас.'),
       h('button', { class: 'btn primary', onclick: (e) => busy(e.currentTarget, async () => {
-        await api('POST', `/api/cabinets/${c.id}/autoload/upload`); toast('Выгрузка запущена. Результат появится в отчёте через несколько минут.'); await loadCabinets(); renderTopbar(); renderContent();
+        const sum = await api('GET', `/api/cabinets/${c.id}/feed-summary`);
+        if (sum.drafts.length && !confirm(`Уйдёт на Авито: ${sum.in_feed}.\nНе уйдут, пока не исправлены ошибки (черновики): ${sum.drafts.length}\n — ${sum.drafts.map((d) => d.title).join('\n — ')}\n\nВыгрузить остальные?`)) return;
+        if (sum.published_with_errors.length && !confirm(`У ${sum.published_with_errors.length} уже опубликованных объявлений есть ошибки — Авито может отклонить изменения по ним:\n — ${sum.published_with_errors.map((d) => d.title).join('\n — ')}\n\nВсё равно выгрузить?`)) return;
+        const r = await api('POST', `/api/cabinets/${c.id}/autoload/upload`);
+        toast(`Выгрузка запущена: ${r.in_feed} объявл. Результат появится в «Отчёте автозагрузки» через несколько минут.`); await loadCabinets(); renderTopbar(); renderContent();
       }) }, 'Выгрузить на Авито')));
   }
   if (!state.publicUrl) page.append(h('div', { class: 'banner info' }, 'PUBLIC_URL не задан: Авито не сможет скачать фид и фото. Создавать и редактировать объявления можно, но публикация заработает после настройки публичного адреса.'));
@@ -432,9 +436,9 @@ async function renderAds(content) {
         ads.map((a) => h('tr', { class: a.status === 'removed' ? 'removed' : '' },
           h('td', {}, h('div', { class: 'adthumb', style: { backgroundImage: a.images[0] ? `url("${encodeURI(a.images[0])}")` : '' } })),
           h('td', {}, h('div', {}, a.title), h('div', { class: 'hint' }, a.avito_id ? h('a', { href: `https://www.avito.ru/${a.avito_id}`, target: '_blank', rel: 'noopener' }, `№ ${a.avito_id}`) : 'ещё не на Авито')),
-          h('td', {}, a.category || h('span', { class: 'hint' }, 'не указана')),
+          h('td', {}, a.category || h('span', { class: 'hint' }, 'не выбрана')),
           h('td', {}, fmtPrice(a.price)),
-          h('td', {}, h('span', { class: 'status ' + (a.status === 'removed' ? 'removed' : 'active') }, a.status === 'removed' ? 'Снято' : 'В фиде')),
+          h('td', {}, adStatus(a)),
           h('td', { style: { textAlign: 'right', whiteSpace: 'nowrap' } },
             a.status === 'active'
               ? [h('button', { class: 'btn small', onclick: () => adModal(c, a, loadAds) }, 'Изменить'), ' ',
@@ -448,6 +452,16 @@ async function renderAds(content) {
     } catch (e) { adsBox.replaceChildren(h('div', { class: 'banner err' }, e.message)); }
   }
   loadAds(); loadItems();
+}
+
+function adStatus(a) {
+  if (a.status === 'removed') return h('span', { class: 'status removed' }, 'Снято');
+  const errs = (a.problems || []).filter((p) => p.level === 'error');
+  const warns = (a.problems || []).filter((p) => p.level === 'warn');
+  const tip = [...errs, ...warns].map((p) => `${p.level === 'error' ? '✗' : '!'} ${p.label}: ${p.msg}`).join('\n');
+  if (errs.length && !a.avito_id) return h('span', { class: 'status draft', title: tip }, `Черновик · ошибок: ${errs.length}`);
+  if (errs.length) return h('span', { class: 'status rejected', title: tip }, `В фиде · ошибок: ${errs.length}`);
+  return h('span', { class: 'status active', title: tip || 'Готово к выгрузке' }, warns.length ? 'В фиде · есть замечания' : 'В фиде');
 }
 
 function avitoItemsTable(c, items, onImported) {
@@ -473,81 +487,218 @@ function avitoItemsTable(c, items, onImported) {
     }));
 }
 
-const PRESETS = {
-  'Товары (общие)': ['GoodsType', 'AdType', 'Condition'],
-  'Услуги': ['ServiceType', 'ServiceSubtype'],
-  'Квартиры': ['OperationType', 'MarketType', 'HouseType', 'Floor', 'Floors', 'Rooms', 'Square'],
-  'Автомобили': ['Make', 'Model', 'Year', 'Kilometrage', 'Condition', 'BodyType', 'Transmission', 'FuelType'],
-  'Работа (вакансии)': ['Industry', 'JobType', 'Experience', 'Salary'],
-};
+// ---------- справочник категорий (кеш на сессию) ----------
+const catalog = { tree: null, source: null, leaves: [], specs: new Map() };
+async function loadCatalog(cabId) {
+  if (catalog.tree) return catalog;
+  const r = await api('GET', '/api/catalog/tree?cabinet=' + cabId);
+  catalog.tree = r.tree; catalog.source = r.source; catalog.leaves = [];
+  (function walk(nodes, path) {
+    for (const n of nodes) {
+      if (n.children) walk(n.children, [...path, n.name]);
+      else catalog.leaves.push({ slug: n.slug, path: [...path, n.name], text: [...path, n.name].join(' → ') });
+    }
+  })(r.tree, []);
+  return catalog;
+}
+async function loadSpec(slug, cabId) {
+  if (!catalog.specs.has(slug)) catalog.specs.set(slug, await api('GET', `/api/catalog/spec?slug=${encodeURIComponent(slug)}&cabinet=${cabId}`));
+  return catalog.specs.get(slug);
+}
 
 function adModal(c, ad, onSaved, note) {
-  const a = ad || { category: '', title: '', description: '', price: '', address: '', contact_phone: '', images: [], extra: {}, extra_xml: '', avito_id: null };
+  const a = ad || { category_slug: null, category: '', title: '', description: '', price: '', address: '', contact_phone: '', images: [], extra: {}, extra_xml: '', avito_id: null };
+  let slug = a.category_slug || null;
+  let spec = null;
+  const values = { ...a.extra };          // значения полей категории и ручных полей
+  let images = [...a.images];
+  const inputs = new Map();               // tag -> элемент (для подсветки ошибок)
+
+  // ---- общие поля ----
+  const counter = (el, max) => { const s = h('span', { class: 'counter' }); const upd = () => { s.textContent = `${el.value.length}/${max}`; s.classList.toggle('over', el.value.length > max); }; el.addEventListener('input', upd); upd(); return s; };
   const f = {
-    category: h('input', { type: 'text', value: a.category, placeholder: 'Например: Ремонт и строительство' }),
-    title: h('input', { type: 'text', value: a.title, maxlength: 50 }),
-    description: h('textarea', { rows: 6, value: a.description }),
-    price: h('input', { type: 'number', value: a.price ?? '' }),
+    title: h('input', { type: 'text', value: a.title, placeholder: 'Коротко: что продаёте или предлагаете' }),
+    description: h('textarea', { rows: 6, value: a.description, placeholder: 'Подробно: состояние, комплектация, условия, как связаться' }),
+    price: h('input', { type: 'text', inputmode: 'numeric', value: a.price ?? '' }),
     address: h('input', { type: 'text', value: a.address, placeholder: c.default_address || 'Город, улица, дом' }),
     contact_phone: h('input', { type: 'text', value: a.contact_phone, placeholder: c.contact_phone || '+7…' }),
-    avito_id: h('input', { type: 'number', value: a.avito_id ?? '', placeholder: 'если объявление уже есть на Авито' }),
+    avito_id: h('input', { type: 'text', inputmode: 'numeric', value: a.avito_id ?? '', placeholder: 'если объявление уже есть на Авито' }),
+    category: h('input', { type: 'text', value: a.category, placeholder: 'Category, как в формате Авито' }),
     extra_xml: h('textarea', { rows: 3, class: 'mono', value: a.extra_xml, placeholder: '<Models><Model>…</Model></Models>' }),
   };
-  let images = [...a.images];
+  [['Title', f.title], ['Description', f.description], ['Price', f.price], ['Address', f.address], ['Category', f.category]].forEach(([t, el]) => inputs.set(t, el));
+  const priceField = h('label', { class: 'field' }, h('span', {}, 'Цена, ₽ ', h('b', { class: 'req' }, '*')), f.price);
+
+  // ---- фото ----
   const imgsBox = h('div', { class: 'imgs' });
   const fileInp = h('input', { type: 'file', accept: 'image/*', multiple: true, style: { display: 'none' }, onchange: async () => {
     const fd = new FormData(); [...fileInp.files].forEach((fl) => fd.append('images', fl));
-    try { const r = await api('POST', '/api/uploads', null, { form: fd }); images.push(...r.urls); drawImgs(); } catch (e) { fail(e); }
+    try { const r = await api('POST', '/api/uploads', null, { form: fd }); images.push(...r.urls); drawImgs(); check(); } catch (e) { fail(e); }
     fileInp.value = '';
   } });
   const drawImgs = () => imgsBox.replaceChildren(
-    ...images.map((u, i) => h('div', { class: 'im', style: { backgroundImage: `url("${encodeURI(u)}")` }, title: u }, h('button', { onclick: () => { images.splice(i, 1); drawImgs(); } }, '×'))),
+    ...images.map((u, i) => h('div', { class: 'im', style: { backgroundImage: `url("${encodeURI(u)}")` }, title: i === 0 ? 'Главное фото' : u },
+      h('button', { title: 'Убрать', onclick: () => { images.splice(i, 1); drawImgs(); check(); } }, '×'),
+      i > 0 && h('button', { class: 'first', title: 'Сделать главным', onclick: () => { images.unshift(...images.splice(i, 1)); drawImgs(); } }, '★'))),
     h('div', { class: 'add', title: 'Загрузить фото', onclick: () => fileInp.click() }, '+'),
-    h('button', { class: 'btn small', style: { alignSelf: 'center' }, onclick: () => { const u = prompt('Ссылка на фото (https://…)'); if (u) { images.push(u.trim()); drawImgs(); } } }, 'по ссылке'));
+    h('button', { class: 'btn small', style: { alignSelf: 'center' }, onclick: () => { const u = prompt('Ссылка на фото (https://…)'); if (u) { images.push(u.trim()); drawImgs(); check(); } } }, 'по ссылке'));
   drawImgs();
+  inputs.set('Images', imgsBox);
 
-  const kvBox = h('div');
-  const kvRows = [];
+  // ---- категория ----
+  const catBox = h('div', { class: 'catbox' });
+  const fieldsBox = h('div');
+  const manualBox = h('div');
+
+  function drawCategory() {
+    if (slug && spec) {
+      catBox.replaceChildren(h('div', { class: 'row' },
+        h('div', { class: 'grow catpath' }, (spec.path?.length ? spec.path : [spec.fixed?.Category || slug]).join(' → ')),
+        h('button', { class: 'btn small', onclick: () => { slug = null; spec = null; drawCategory(); drawFields(); check(); } }, 'Сменить')));
+      return;
+    }
+    const search = h('input', { type: 'text', placeholder: 'Начните вводить: квартира, диван, ремонт, вакансия…' });
+    const list = h('div', { class: 'catlist' });
+    const draw = () => {
+      const q = search.value.trim().toLowerCase();
+      const found = catalog.leaves.filter((l) => !q || l.text.toLowerCase().includes(q)).slice(0, 80);
+      list.replaceChildren(...found.map((l) => h('div', { class: 'catitem', onclick: () => pick(l.slug) }, l.text)),
+        !found.length && h('div', { class: 'hint' }, 'Ничего не найдено. Можно заполнить категорию вручную в разделе «Дополнительно».'));
+    };
+    search.addEventListener('input', draw);
+    catBox.replaceChildren(search, list,
+      catalog.source === 'builtin' && h('div', { class: 'hint', style: { marginTop: '6px' } },
+        'Встроенный справочник частых категорий. Когда подключите аккаунт Авито, сервис попробует загрузить полный справочник с Авито.'));
+    draw();
+    setTimeout(() => search.focus(), 50);
+  }
+
+  async function pick(s) {
+    try {
+      spec = await loadSpec(s, c.id); slug = s;
+      if (spec.error) toast(spec.error, { title: 'Поля категории не загрузились', error: true });
+      drawCategory(); drawFields(); check();
+    } catch (e) { fail(e); }
+  }
+
+  function fieldInput(fd) {
+    const v = values[fd.tag] ?? '';
+    const set = (val) => { values[fd.tag] = val; check(); };
+    let el;
+    if (fd.values?.length && fd.multiple) {
+      const chosen = new Set(String(v).split('|').map((x) => x.trim()).filter(Boolean));
+      el = h('div', { class: 'checks' }, fd.values.map((opt) => h('label', {},
+        h('input', { type: 'checkbox', checked: chosen.has(opt), onchange: (e) => { e.target.checked ? chosen.add(opt) : chosen.delete(opt); set([...chosen].join('|')); } }), ' ', opt)));
+    } else if (fd.values?.length && (fd.strict || fd.values.length <= 12)) {
+      el = h('select', { onchange: (e) => set(e.target.value) },
+        h('option', { value: '' }, '— выберите —'),
+        fd.values.map((opt) => h('option', { value: opt, selected: opt === v }, opt)),
+        v && !fd.values.includes(v) && h('option', { value: v, selected: true }, v + ' (не из списка)'));
+    } else if (fd.values?.length) {
+      const id = 'dl-' + fd.tag;
+      el = h('div', {}, h('input', { type: 'text', list: id, value: v, oninput: (e) => set(e.target.value) }), h('datalist', { id }, fd.values.map((opt) => h('option', { value: opt }))));
+    } else if (fd.type === 'textarea') {
+      el = h('textarea', { rows: 3, value: v, oninput: (e) => set(e.target.value) });
+    } else {
+      el = h('input', { type: 'text', inputmode: fd.type === 'number' ? 'decimal' : undefined, value: v, oninput: (e) => set(e.target.value) });
+    }
+    inputs.set(fd.tag, el);
+    return h('label', { class: 'field' },
+      h('span', {}, fd.label, fd.unit ? `, ${fd.unit}` : '', fd.required ? h('b', { class: 'req' }, ' *') : ''),
+      el, fd.hint && h('div', { class: 'hint' }, fd.hint));
+  }
+
+  function drawFields() {
+    for (const k of [...inputs.keys()]) if (!['Title', 'Description', 'Price', 'Address', 'Category', 'Images'].includes(k)) inputs.delete(k);
+    priceField.style.display = spec?.base?.price === false ? 'none' : '';
+    const specTags = new Set((spec?.fields || []).map((x) => x.tag));
+    fieldsBox.replaceChildren(spec?.fields?.length
+      ? h('div', {}, h('div', { class: 'section' }, 'Параметры категории'),
+          spec.source === 'builtin' && h('div', { class: 'hint', style: { marginBottom: '8px' } }, 'Списки значений — подсказки по формату Авито. Звёздочкой отмечены поля, без которых Авито обычно не принимает объявление.'),
+          h('div', { class: 'grid2' }, spec.fields.map(fieldInput)))
+      : slug ? h('div', { class: 'hint' }, 'У этой категории нет дополнительных полей.') : null);
+    // ручные поля: всё, что есть в объявлении, но не описано справочником
+    manualBox.replaceChildren();
+    const fixedTags = new Set(Object.keys(spec?.fixed || {}));
+    for (const [k, v] of Object.entries(values)) if (!specTags.has(k) && !fixedTags.has(k)) addKv(k, v);
+  }
+
   const addKv = (k = '', v = '') => {
-    if (k && kvRows.some((r) => r.k.value === k)) return;
-    const row = { k: h('input', { type: 'text', value: k, placeholder: 'Поле (напр. GoodsType)' }), v: h('input', { type: 'text', value: v, placeholder: 'Значение' }) };
-    row.el = h('div', { class: 'kv' }, row.k, row.v, h('button', { class: 'icon-btn', onclick: () => { row.el.remove(); kvRows.splice(kvRows.indexOf(row), 1); } }, '×'));
-    kvRows.push(row); kvBox.append(row.el);
+    const kIn = h('input', { type: 'text', value: k, placeholder: 'Поле (тег из формата Авито)' });
+    const vIn = h('input', { type: 'text', value: v, placeholder: 'Значение' });
+    let prev = k;
+    const sync = () => { if (prev && prev !== kIn.value) delete values[prev]; prev = kIn.value.trim(); if (prev) values[prev] = vIn.value; check(); };
+    kIn.addEventListener('change', sync); vIn.addEventListener('input', sync);
+    const row = h('div', { class: 'kv' }, kIn, vIn, h('button', { class: 'icon-btn', onclick: () => { delete values[kIn.value.trim()]; row.remove(); check(); } }, '×'));
+    manualBox.append(row);
   };
-  Object.entries(a.extra).forEach(([k, v]) => addKv(k, v));
-  const preset = h('select', { style: { width: 'auto' }, onchange: () => { (PRESETS[preset.value] || []).forEach((k) => addKv(k)); preset.value = ''; } },
-    h('option', { value: '' }, 'Добавить поля категории…'), Object.keys(PRESETS).map((p) => h('option', { value: p }, p)));
+
+  // ---- проверка ----
+  const problemsBox = h('div', { class: 'problems' });
+  const body = () => {
+    const fixed = new Set(Object.keys(spec?.fixed || {}));
+    const extra = Object.fromEntries(Object.entries(values).filter(([k, v]) => !fixed.has(k) && String(v).trim()));
+    return { category_slug: slug, category: f.category.value, title: f.title.value, description: f.description.value, price: f.price.value,
+      address: f.address.value, contact_phone: f.contact_phone.value, avito_id: f.avito_id.value || null, images, extra, extra_xml: f.extra_xml.value };
+  };
+  let problems = [];
+  let tCheck;
+  function check() {
+    clearTimeout(tCheck);
+    tCheck = setTimeout(async () => {
+      try { problems = (await api('POST', `/api/cabinets/${c.id}/ads/validate`, body())).problems; drawProblems(); } catch {}
+    }, 350);
+  }
+  function drawProblems() {
+    for (const el of inputs.values()) el.classList?.remove('invalid', 'warning');
+    for (const p of problems) inputs.get(p.tag)?.classList?.add(p.level === 'error' ? 'invalid' : 'warning');
+    const errs = problems.filter((p) => p.level === 'error'), warns = problems.filter((p) => p.level === 'warn');
+    problemsBox.replaceChildren(
+      !problems.length ? h('div', { class: 'ok' }, '✓ Всё заполнено, объявление готово к выгрузке на Авито') : null,
+      errs.length ? h('div', { class: 'errs' }, h('b', {}, `Не заполнено или ошибка (${errs.length}):`), h('ul', {}, errs.map((p) => h('li', {}, `${p.label}: ${p.msg}`)))) : null,
+      warns.length ? h('div', { class: 'warns' }, h('b', {}, 'Стоит проверить:'), h('ul', {}, warns.map((p) => h('li', {}, `${p.label}: ${p.msg}`)))) : null);
+  }
+  [f.title, f.description, f.price, f.address, f.category].forEach((el) => el.addEventListener('input', check));
 
   const save = async (btn) => busy(btn, async () => {
-    const extra = {};
-    kvRows.forEach((r) => { if (r.k.value.trim()) extra[r.k.value.trim()] = r.v.value; });
-    const body = { category: f.category.value, title: f.title.value, description: f.description.value, price: f.price.value, address: f.address.value,
-      contact_phone: f.contact_phone.value, avito_id: f.avito_id.value || null, images, extra, extra_xml: f.extra_xml.value };
-    if (ad?.id) await api('PUT', '/api/ads/' + ad.id, body); else await api('POST', `/api/cabinets/${c.id}/ads`, body);
-    close(); toast('Сохранено. Не забудьте выгрузить изменения на Авито.');
+    const saved = ad?.id ? await api('PUT', '/api/ads/' + ad.id, body()) : await api('POST', `/api/cabinets/${c.id}/ads`, body());
+    close();
+    const errs = saved.problems.filter((p) => p.level === 'error').length;
+    if (!errs) toast('Сохранено. Нажмите «Выгрузить на Авито», чтобы отправить изменения.');
+    else if (saved.avito_id) toast(`Сохранено, но есть ошибки (${errs}). Объявление уже на Авито и останется в фиде — Авито может отклонить изменения.`, { error: true, timeout: 9000 });
+    else toast(`Сохранено как черновик: на Авито не попадёт, пока не исправите ошибки (${errs}).`, { timeout: 9000 });
     refreshCabinetsSoon();
     if (onSaved) onSaved(); else if (state.tab === 'ads') renderContent();
   });
 
-  const close = modal(ad?.id ? 'Редактирование объявления' : 'Новое объявление', h('div', {},
+  const close = modal(ad?.id ? 'Редактирование объявления' : 'Новое объявление', h('div', { class: 'adform' },
     note && h('div', { class: 'banner info' }, note),
-    h('div', { class: 'grid2' },
-      h('label', { class: 'field' }, h('span', {}, 'Категория (как в формате Авито)'), f.category),
-      h('label', { class: 'field' }, h('span', {}, 'Цена, ₽'), f.price)),
-    h('label', { class: 'field' }, h('span', {}, 'Заголовок (до 50 символов)'), f.title),
-    h('label', { class: 'field' }, h('span', {}, 'Описание'), f.description),
-    h('div', { class: 'field', style: { marginBottom: '12px' } }, h('div', { class: 'hint', style: { marginBottom: '6px' } }, 'Фотографии'), imgsBox, fileInp),
-    h('div', { class: 'grid2' },
-      h('label', { class: 'field' }, h('span', {}, 'Адрес'), f.address),
-      h('label', { class: 'field' }, h('span', {}, 'Телефон'), f.contact_phone)),
-    h('label', { class: 'field' }, h('span', {}, 'AvitoId'), f.avito_id),
-    h('div', { class: 'field' },
-      h('div', { class: 'row', style: { marginBottom: '6px' } }, h('div', { class: 'grow hint' }, 'Поля категории. Несколько значений — через «|». ',
-        h('a', { href: 'https://autoload.avito.ru/format/', target: '_blank', rel: 'noopener' }, 'Справочник полей')), preset,
+    h('div', { class: 'section' }, 'Категория'), catBox,
+    h('div', { class: 'section' }, 'Объявление'),
+    h('label', { class: 'field' }, h('span', {}, 'Заголовок ', h('b', { class: 'req' }, '*'), ' ', counter(f.title, 50)), f.title),
+    h('label', { class: 'field' }, h('span', {}, 'Описание ', h('b', { class: 'req' }, '*'), ' ', counter(f.description, 7500)), f.description),
+    h('div', { class: 'grid2' }, priceField, h('label', { class: 'field' }, h('span', {}, 'Телефон'), f.contact_phone)),
+    h('label', { class: 'field' }, h('span', {}, 'Адрес ', h('b', { class: 'req' }, '*')), f.address),
+    h('div', { class: 'field' }, h('div', { class: 'hint', style: { marginBottom: '6px' } }, 'Фото (первое — главное)'), imgsBox, fileInp),
+    fieldsBox,
+    h('details', { class: 'more' }, h('summary', {}, 'Дополнительно'),
+      h('label', { class: 'field' }, h('span', {}, 'AvitoId'), f.avito_id),
+      !slug && h('label', { class: 'field' }, h('span', {}, 'Категория вручную (если её нет в справочнике)'), f.category),
+      h('div', { class: 'row', style: { marginBottom: '6px' } }, h('div', { class: 'grow hint' }, 'Другие поля формата Авито. Несколько значений — через «|». ',
+        h('a', { href: 'https://autoload.avito.ru/format/', target: '_blank', rel: 'noopener' }, 'Справочник полей')),
         h('button', { class: 'btn small', onclick: () => addKv() }, '+ поле')),
-      kvBox),
-    h('details', {}, h('summary', { class: 'hint', style: { cursor: 'pointer' } }, 'Произвольный XML (для сложных полей)'), f.extra_xml)),
+      manualBox,
+      h('label', { class: 'field', style: { marginTop: '10px' } }, h('span', {}, 'Произвольный XML (для сложных полей)'), f.extra_xml)),
+    problemsBox),
     [h('button', { class: 'btn', onclick: () => close() }, 'Отмена'), h('button', { class: 'btn primary', onclick: (e) => save(e.currentTarget) }, 'Сохранить')], { wide: true });
+
+  (async () => {
+    try {
+      await loadCatalog(c.id);
+      if (slug) { try { spec = await loadSpec(slug, c.id); } catch { slug = null; } }
+    } catch (e) { fail(e); }
+    drawCategory(); drawFields(); check();
+  })();
 }
 
 async function reportModal(c) {

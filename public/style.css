@@ -170,3 +170,31 @@ input.price-edit { width: 110px; }
   .mobile-only { display: inline-block !important; }
 }
 .mobile-only { display: none; }
+
+/* ---------- форма объявления ---------- */
+.adform .section { font-weight: 600; font-size: 13px; text-transform: none; color: var(--text); margin: 18px 0 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.adform .section:first-of-type { border-top: 0; padding-top: 0; margin-top: 0; }
+.req { color: var(--danger); font-weight: 600; }
+.counter { float: right; font-size: 11px; color: var(--muted); }
+.counter.over { color: var(--danger); font-weight: 600; }
+.catbox .catlist { max-height: 220px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; margin-top: 6px; }
+.catitem { padding: 7px 10px; cursor: pointer; border-bottom: 1px solid #f1f2f4; }
+.catitem:hover { background: var(--accent-soft); }
+.catpath { font-weight: 600; padding: 8px 10px; background: var(--accent-soft); border-radius: 8px; }
+.checks { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 4px 0; }
+.checks label { display: flex; align-items: center; gap: 4px; font-size: 13px; cursor: pointer; }
+.invalid, input.invalid, select.invalid, textarea.invalid { border-color: var(--danger) !important; box-shadow: 0 0 0 3px #fde2e2 !important; }
+.imgs.invalid { outline: 2px solid var(--danger); outline-offset: 3px; border-radius: 8px; }
+.warning, input.warning, select.warning { border-color: #f59e0b !important; }
+.imgs.warning { outline: 2px dashed #f59e0b; outline-offset: 3px; border-radius: 8px; }
+.imgs .im button.first { right: auto; left: 2px; }
+details.more { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+details.more summary { cursor: pointer; color: var(--muted); margin-bottom: 10px; }
+.problems { margin-top: 14px; font-size: 13px; }
+.problems ul { margin: 4px 0 0; padding-left: 18px; }
+.problems .ok { color: var(--ok); font-weight: 600; }
+.problems .errs { background: #fff1f0; border: 1px solid #ffa39e; border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; }
+.problems .warns { background: #fff7e6; border: 1px solid #ffd591; border-radius: 8px; padding: 8px 12px; }
+.status.draft { background: #fff7e6; color: #b45309; }
+.adform .imgs { margin-bottom: 10px; }
+table.list td:nth-child(4) { white-space: nowrap; }

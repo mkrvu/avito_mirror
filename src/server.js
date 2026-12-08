@@ -6,6 +6,7 @@ import { config, ROOT } from './config.js';
 import { db } from './db.js';
 import { Avito, avitoFor, AvitoError } from './avito.js';
 import { buildFeed } from './feed.js';
+import { getTree, getSpec, validateAd, hasErrors } from './catalog.js';
 import { sseHandler, broadcast, syncCabinet, syncChatMessages, saveMessages, chatView, handleWebhook, startPolling, recountUnread } from './sync.js';
 
 const app = express();
@@ -277,23 +278,40 @@ app.post('/api/cabinets/:id/avito-items/:itemId/import', async (req, res) => {
   const it = req.body || {};
   const r = db.prepare('INSERT INTO ads (cabinet_id,ext_id,avito_id,category,title,price,address) VALUES (?,?,?,?,?,?,?)')
     .run(cab.id, `hub-${cab.id}-${itemId}`, itemId, it.category?.name || '', it.title || '', it.price ?? null, it.address || '');
-  res.json(adOut(db.prepare('SELECT * FROM ads WHERE id=?').get(r.lastInsertRowid)));
+  const row = db.prepare('SELECT * FROM ads WHERE id=?').get(r.lastInsertRowid);
+  db.prepare('UPDATE ads SET problems=? WHERE id=?').run(JSON.stringify(validateAd(row, null, cab)), row.id);
+  res.json(adOut(db.prepare('SELECT * FROM ads WHERE id=?').get(row.id)));
+});
+
+// ======================= Справочник категорий =======================
+app.get('/api/catalog/tree', async (req, res) => res.json(await getTree(Number(req.query.cabinet) || null)));
+app.get('/api/catalog/spec', async (req, res) => {
+  const spec = await getSpec(String(req.query.slug || ''), Number(req.query.cabinet) || null);
+  if (!spec) return res.status(404).json({ error: 'Категория не найдена в справочнике' });
+  res.json(spec);
 });
 
 // ======================= Объявления через Автозагрузку =======================
-const adOut = (a) => a && ({ ...a, images: JSON.parse(a.images || '[]'), extra: JSON.parse(a.extra || '{}') });
+const adOut = (a) => a && ({ ...a, images: JSON.parse(a.images || '[]'), extra: JSON.parse(a.extra || '{}'), problems: JSON.parse(a.problems || '[]') });
 const markDirty = (cabId) => { db.prepare('UPDATE cabinets SET feed_dirty=1 WHERE id=?').run(cabId); broadcast('cabinets', {}); };
 
-function adFields(b) {
-  const price = b.price === '' || b.price === null || b.price === undefined ? null : Math.round(Number(b.price));
+async function adFields(b, cab) {
+  const price = b.price === '' || b.price === null || b.price === undefined ? null : Math.round(Number(String(b.price).replace(',', '.')));
   if (price !== null && !Number.isFinite(price)) throw Object.assign(new Error('Некорректная цена'), { status: 400 });
+  const slug = b.category_slug ? String(b.category_slug) : null;
+  const spec = slug ? await getSpec(slug, cab.id) : null;
   const extra = {};
   for (const [k, v] of Object.entries(b.extra || {})) if (k.trim() && String(v).trim()) extra[k.trim()] = String(v).trim();
-  return {
-    category: String(b.category || '').trim(),
+  // Поля, которые задаёт сама категория (Category, OperationType...), берутся из справочника.
+  Object.assign(extra, spec?.fixed || {});
+  const category = extra.Category || String(b.category || '').trim();
+  delete extra.Category;
+  const f = {
+    category_slug: slug,
+    category,
     title: String(b.title || '').trim(),
     description: String(b.description || ''),
-    price,
+    price: spec?.base?.price === false ? null : price,
     address: String(b.address || '').trim(),
     contact_phone: String(b.contact_phone || '').trim(),
     images: JSON.stringify((b.images || []).filter(Boolean).slice(0, 40)),
@@ -301,30 +319,57 @@ function adFields(b) {
     extra_xml: String(b.extra_xml || ''),
     avito_id: b.avito_id ? Number(b.avito_id) : null,
   };
+  f.problems = JSON.stringify(validateAd(f, spec, cab));
+  return f;
+}
+
+// Перепроверить все объявления кабинета (справочник или адрес по умолчанию могли измениться).
+async function revalidateCabinet(cab) {
+  for (const a of db.prepare("SELECT * FROM ads WHERE cabinet_id=? AND status='active'").all(cab.id)) {
+    const spec = a.category_slug ? await getSpec(a.category_slug, cab.id) : null;
+    db.prepare('UPDATE ads SET problems=? WHERE id=?').run(JSON.stringify(validateAd(a, spec, cab)), a.id);
+  }
+}
+
+function feedSummary(cabId) {
+  const ads = db.prepare("SELECT * FROM ads WHERE cabinet_id=? AND status='active'").all(cabId).map(adOut);
+  const bad = (a) => hasErrors(a.problems);
+  return {
+    in_feed: ads.filter((a) => a.avito_id || !bad(a)).length,
+    drafts: ads.filter((a) => !a.avito_id && bad(a)).map((a) => ({ id: a.id, title: a.title })),
+    published_with_errors: ads.filter((a) => a.avito_id && bad(a)).map((a) => ({ id: a.id, title: a.title })),
+  };
 }
 
 app.get('/api/cabinets/:id/ads', (req, res) => {
   res.json(db.prepare("SELECT * FROM ads WHERE cabinet_id=? ORDER BY status='removed', updated_at DESC").all(req.params.id).map(adOut));
 });
 
-app.post('/api/cabinets/:id/ads', (req, res) => {
+// Проверка без сохранения — для подсветки ошибок в форме.
+app.post('/api/cabinets/:id/ads/validate', async (req, res) => {
   const cab = getCab(req.params.id);
-  const f = adFields(req.body || {});
+  const f = await adFields(req.body || {}, cab);
+  res.json({ problems: JSON.parse(f.problems), category: f.category });
+});
+
+app.post('/api/cabinets/:id/ads', async (req, res) => {
+  const cab = getCab(req.params.id);
+  const f = await adFields(req.body || {}, cab);
   if (!f.title) return res.status(400).json({ error: 'Укажите заголовок' });
-  const r = db.prepare(`INSERT INTO ads (cabinet_id,ext_id,avito_id,category,title,description,price,address,contact_phone,images,extra,extra_xml)
-    VALUES (@cabinet_id,@ext_id,@avito_id,@category,@title,@description,@price,@address,@contact_phone,@images,@extra,@extra_xml)`)
+  const r = db.prepare(`INSERT INTO ads (cabinet_id,ext_id,avito_id,category_slug,category,title,description,price,address,contact_phone,images,extra,extra_xml,problems)
+    VALUES (@cabinet_id,@ext_id,@avito_id,@category_slug,@category,@title,@description,@price,@address,@contact_phone,@images,@extra,@extra_xml,@problems)`)
     .run({ ...f, cabinet_id: cab.id, ext_id: `hub-${cab.id}-${crypto.randomBytes(5).toString('hex')}` });
   markDirty(cab.id);
   res.json(adOut(db.prepare('SELECT * FROM ads WHERE id=?').get(r.lastInsertRowid)));
 });
 
-app.put('/api/ads/:id', (req, res) => {
+app.put('/api/ads/:id', async (req, res) => {
   const ad = db.prepare('SELECT * FROM ads WHERE id=?').get(req.params.id);
   if (!ad) return res.status(404).json({ error: 'Объявление не найдено' });
-  const f = adFields(req.body || {});
+  const f = await adFields(req.body || {}, getCab(ad.cabinet_id));
   if (!f.title) return res.status(400).json({ error: 'Укажите заголовок' });
-  db.prepare(`UPDATE ads SET avito_id=COALESCE(@avito_id,avito_id), category=@category, title=@title, description=@description, price=@price, address=@address,
-    contact_phone=@contact_phone, images=@images, extra=@extra, extra_xml=@extra_xml, updated_at=unixepoch() WHERE id=@id`).run({ ...f, id: ad.id });
+  db.prepare(`UPDATE ads SET avito_id=COALESCE(@avito_id,avito_id), category_slug=@category_slug, category=@category, title=@title, description=@description, price=@price,
+    address=@address, contact_phone=@contact_phone, images=@images, extra=@extra, extra_xml=@extra_xml, problems=@problems, updated_at=unixepoch() WHERE id=@id`).run({ ...f, id: ad.id });
   markDirty(ad.cabinet_id);
   res.json(adOut(db.prepare('SELECT * FROM ads WHERE id=?').get(ad.id)));
 });
@@ -342,10 +387,11 @@ app.delete('/api/ads/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/ads/:id/restore', (req, res) => {
+app.post('/api/ads/:id/restore', async (req, res) => {
   const ad = db.prepare('SELECT * FROM ads WHERE id=?').get(req.params.id);
   if (!ad) return res.status(404).json({ error: 'Объявление не найдено' });
-  db.prepare("UPDATE ads SET status='active', updated_at=unixepoch() WHERE id=?").run(ad.id);
+  const spec = ad.category_slug ? await getSpec(ad.category_slug, ad.cabinet_id) : null;
+  db.prepare("UPDATE ads SET status='active', problems=?, updated_at=unixepoch() WHERE id=?").run(JSON.stringify(validateAd(ad, spec, getCab(ad.cabinet_id))), ad.id);
   markDirty(ad.cabinet_id);
   res.json(adOut(db.prepare('SELECT * FROM ads WHERE id=?').get(ad.id)));
 });
@@ -377,12 +423,20 @@ app.post('/api/cabinets/:id/autoload/connect', async (req, res) => {
 });
 
 // Запустить выгрузку фида прямо сейчас.
+// Черновики с ошибками в фид не попадают; ответ говорит, что уйдёт на Авито, а что нет.
+app.get('/api/cabinets/:id/feed-summary', async (req, res) => {
+  const cab = getCab(req.params.id);
+  await revalidateCabinet(cab);
+  res.json(feedSummary(cab.id));
+});
+
 app.post('/api/cabinets/:id/autoload/upload', async (req, res) => {
   const cab = getCab(req.params.id);
+  await revalidateCabinet(cab);
   await new Avito(cab).autoloadUpload();
   db.prepare('UPDATE cabinets SET feed_dirty=0 WHERE id=?').run(cab.id);
   broadcast('cabinets', {});
-  res.json({ ok: true });
+  res.json({ ok: true, ...feedSummary(cab.id) });
 });
 
 // Последний отчёт автозагрузки + проставление AvitoId новым объявлениям.

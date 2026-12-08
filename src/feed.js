@@ -43,6 +43,9 @@ export function adToXml(ad, cabinet) {
 
 export function buildFeed(cabinet) {
   // Снятые объявления в фид не попадают — Авито снимает с публикации то, чего нет в файле.
-  const ads = db.prepare("SELECT * FROM ads WHERE cabinet_id=? AND status='active' ORDER BY id").all(cabinet.id);
+  // Черновики (новые объявления с ошибками заполнения) тоже не попадают: Авито их всё равно отклонит.
+  // Уже опубликованные (есть AvitoId) остаются в фиде даже с ошибками — иначе Авито снимет их с публикации.
+  const ads = db.prepare("SELECT * FROM ads WHERE cabinet_id=? AND status='active' ORDER BY id").all(cabinet.id)
+    .filter((a) => a.avito_id || !JSON.parse(a.problems || '[]').some((x) => x.level === 'error'));
   return `<?xml version="1.0" encoding="UTF-8"?>\n<Ads formatVersion="3" target="Avito.ru">\n${ads.map((a) => adToXml(a, cabinet)).join('\n')}\n</Ads>\n`;
 }

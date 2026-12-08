@@ -1,6 +1,6 @@
 {
   "name": "avito-hub",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Мульти-кабинет для аккаунтов Авито: объявления и сообщения в одном месте",
   "main": "src/server.js",
   "scripts": {

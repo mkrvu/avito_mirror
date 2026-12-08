@@ -91,4 +91,14 @@ CREATE TABLE IF NOT EXISTS templates (
 );
 `);
 
+// ---------- миграции ----------
+const cols = (t) => db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
+if (!cols('ads').includes('category_slug')) db.exec('ALTER TABLE ads ADD COLUMN category_slug TEXT');
+if (!cols('ads').includes('problems')) db.exec("ALTER TABLE ads ADD COLUMN problems TEXT NOT NULL DEFAULT '[]'");
+db.exec(`CREATE TABLE IF NOT EXISTS catalog_cache (
+  key        TEXT PRIMARY KEY,
+  data       TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL
+)`);
+
 export const tx = (fn) => db.transaction(fn);

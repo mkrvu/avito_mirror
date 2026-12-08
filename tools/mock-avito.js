@@ -121,6 +121,21 @@ http.createServer(async (req, res) => {
   }
   if (p === '/autoload/v2/reports/last_completed_report') return send(res, 200, { report_id: 1, status: 'success', started_at: new Date().toISOString(), finished_at: new Date().toISOString(), section_stats: { count: 0 } });
   if (p.match(/^\/autoload\/v2\/reports\/\d+\/items$/)) return send(res, 200, { items: [] });
+  // Справочник категорий (формат — предположение, как в src/catalog.js). Включается MOCK_CATALOG=1,
+  // иначе 404 — тогда сервис берёт встроенный справочник.
+  if (p === '/autoload/v1/user-docs/tree') {
+    if (!process.env.MOCK_CATALOG) return send(res, 404, { error: { message: 'not found' } });
+    return send(res, 200, { categories: [{ name: 'Хобби и отдых', slug: 'hobby', nested: [{ name: 'Велосипеды', slug: 'bicycles', show_fields: true }] }] });
+  }
+  if ((m = p.match(/^\/autoload\/v1\/user-docs\/node\/([^/]+)\/fields$/))) {
+    if (!process.env.MOCK_CATALOG) return send(res, 404, { error: { message: 'not found' } });
+    return send(res, 200, { fields: [
+      { tag: 'Category', label: 'Категория', required: true, content: [{ field_type: 'select', values: [{ value: 'Велосипеды' }] }] },
+      { tag: 'Title', label: 'Название', required: true },
+      { tag: 'VehicleType', label: 'Вид велосипеда', required: true, content: [{ field_type: 'select', values: [{ value: 'Горные' }, { value: 'Городские' }, { value: 'Детские' }] }] },
+      { tag: 'WheelDiameter', label: 'Диаметр колёс', type: 'integer' },
+    ] });
+  }
   if (p === '/autoload/v2/items/avito_ids') {
     const ids = (url.searchParams.get('query') || '').split(',').filter(Boolean);
     return send(res, 200, { items: ids.map((ad_id, i) => ({ ad_id, avito_id: 5000000 + seq++ + i })) });
