@@ -1,0 +1,22 @@
+{
+  "name": "avito-hub",
+  "version": "1.0.0",
+  "description": "Мульти-кабинет для аккаунтов Авито: объявления и сообщения в одном месте",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "mock": "node tools/mock-avito.js"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "express": "^5.3.0",
+    "multer": "^2.5.0"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=18.17"
+  },
+  "private": true
+}
